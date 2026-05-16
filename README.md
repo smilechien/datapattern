@@ -213,6 +213,47 @@ NY	7.5	7.4	7.6	7.7	1
 - The app supports both local TXT files and remote TXT URLs.
 
 ---
+2.3 Silhouette Score as an Additional Variable
+The silhouette score[12-14], also translated as the cohesion–separation score, emphasizes two core concepts used to evaluate clustering quality[12]:
+	Cohesion: the average distance between a data point and all other points within the same cluster. Smaller values indicate stronger within-group compactness, as shown in Equation (1). 
+	Separation: the average distance between the data point and the nearest neighboring cluster. Larger values indicate greater separation from other clusters, as shown in Equation (2). 
+The formulas are defined as follows:
+a(i)=\frac{1}{\mid C_I\mid-1}\sum_{j\in C_I,j\neq i}{d(i,j)}\mathrm{(1)}
+
+b(i)={\min\funcapply}_{J\neq I}\left\{\frac{1}{\mid C_J\mid}\sum_{j\in C_J} d(i,j)\right\} \mathrm{(2)}
+
+s\left(i\right)=\frac{b(i)-a(i)}{\max\funcapply{a(i),b(i)}}\mathrm{(3),\ for\ }\mid C_I\mid>1
+
+If a cluster contains only one member:
+s(i)=0
+
+The mean silhouette score of a cluster is:
+s=1∣CI∣i∈CIs(i) (4)
+
+Therefore, the silhouette score ranges from −1 to 1:
+-1\le s(i)\le1\ \mathrm{(5)}
+
+Here, C_{I\ }and C_{J\ }denote the clusters associated with a(i)\ and b(i), respectively; \mid C_I\midand \mid C_J\mid\ represent the corresponding cluster sizes; and d(i,j)\ denotes the distance between data points iand j.
+Interpretation of the silhouette score is as follows:
+	s(i)\ close to 1: the data point is highly cohesive within its own cluster and well separated from neighboring clusters, indicating good clustering quality. 
+	s(i)\ close to 0: the clustering boundary is ambiguous, making cluster assignment uncertain. 
+	s(i)<0: the data point may have been assigned to an inappropriate cluster. 
+2.4 Cohesion Coefficient
+The cohesion term a(i)\ in Equation (1) represents the Euclidean distance within the same cluster without considering the separation effect in Equation (2). Its value ranges from 0 to infinity, where larger values indicate greater distance from the cluster center.
+To normalize cohesion into a bounded metric, the cohesion coefficient is defined as:
+c(i)=\frac{1}{1+a(i)}\mathrm{\ (6)}
+The cohesion coefficient ranges from 0 to 1, where larger values indicate stronger cohesion within the cluster.
+2.5 Different scales in columns
+  App4DataPattern supports multivariate datasets in which value columns may use different scales, such as percentages, counts, scores, or rates (e.g., top 2% scholars 2025). In such cases, mean_row should not be calculated from raw values because large-scale variables may dominate the average and obscure smaller-scale indicators.
+To address this issue, the application applies column-wise z-normalization before computing the overall mean and distance-based metrics. Each value is standardized as:
+z = (x - column mean) / column standard deviation, (7)
+The standardized mean_row is then computed as the average of z-values across selected numeric columns. Thus, mean_row becomes a standardized overall performance index rather than a raw arithmetic mean.
+For mixed-scale datasets, App4DataPattern uses normalized values to compute mean_row, a_star, and sil_width, ensuring that each variable contributes comparably to cohesion and silhouette analysis.
+2.6 URL-link rule
+  App4DataPattern [19] supports URL-driven analysis so that users can open a specific entity’s visualization directly from a shared hyperlink [20-23]. In main.py [24], the first column is treated as the entity ID, and the last column is treated as the entity name. The IDcode2 parameter identifies the target entity to be highlighted, while hospital specifies the selected cluster or group.
+A typical URL contains:
+?hospital=1&IDcode2=CA&plot_type=silhouette&title=USsurvey&data_url=...&lang=en
+where data_url loads an external TXT file, plot_type selects either cohesion or silhouette, title customizes the page title, and lang=en switches the interface to English. When the target ID is found, the app retrieves its numeric values, recomputes mean_row, a_star, sil_width, and neighbor if needed, and displays the entity as a red star against peer cases in the same group.
 
 # Technologies
 
