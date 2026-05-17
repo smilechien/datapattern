@@ -24,6 +24,109 @@ DATA_FILE = Path(__file__).resolve().parent / "nurseratio2025.txt"
 IP_ALLOW_FILE = Path(__file__).resolve().parent / "IPlist.txt"
 IP_LOG_FILE = Path(__file__).resolve().parent / "ip.txt"
 CMC_TRUE_VALUE = "1"
+
+
+def compute_metrics_records(lines):
+    """
+    Compute per-row mean_row, a_i/a*, sil_width, cluster, neighbor, and label
+    from flexible TXT structure. Used by both plotting and download, so the TXT
+    does not need precomputed metric columns.
+    """
+    st = detect_data_structure(lines)
+    headers = st["headers"]
+    value_indices = st["time_indices"]
+    cluster_idx = st.get("cluster_idx")
+    trend_idx = st.get("trend_idx")
+    label_idx = st["label_idx"]
+
+    records = []
+    for line in lines[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        cols = line.split("\t")
+        if len(cols) <= max(value_indices + [label_idx]):
+            continue
+        vec = row_values(cols, value_indices)
+        cluster = normalize_cluster_id(cols[cluster_idx]) if cluster_idx is not None and len(cols) > cluster_idx else "1"
+        if not cluster:
+            cluster = "1"
+        trend_from_file = None
+        if trend_idx is not None and len(cols) > trend_idx and is_number_text(cols[trend_idx]):
+            trend_from_file = to_num(cols[trend_idx])
+        records.append({
+            "id": cols[0].strip(),
+            "vec": vec,
+            "cluster": cluster,
+            "label": cols[label_idx].strip() if len(cols) > label_idx else "",
+            "trend_from_file": trend_from_file,
+        })
+
+    if not records:
+        return [], st
+
+    n = len(records)
+    p = len(value_indices)
+
+    col_means, col_sds, col_ranges = [], [], []
+    for k in range(p):
+        vals_k = [r["vec"][k] for r in records]
+        mu = mean_or_zero(vals_k)
+        var = mean_or_zero([(v - mu) ** 2 for v in vals_k])
+        sd = math.sqrt(var) if var > 0 else 0.0
+        col_means.append(mu)
+        col_sds.append(sd)
+        col_ranges.append(max(vals_k) - min(vals_k) if vals_k else 0.0)
+
+    nonzero_ranges = [r for r in col_ranges if r > 0]
+    range_ratio = (max(nonzero_ranges) / min(nonzero_ranges)) if len(nonzero_ranges) >= 2 and min(nonzero_ranges) > 0 else 1.0
+    mixed_scale = range_ratio > 10
+
+    for r in records:
+        r["zvec"] = [
+            ((r["vec"][k] - col_means[k]) / col_sds[k]) if col_sds[k] > 0 else 0.0
+            for k in range(p)
+        ]
+
+    dist = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = euclidean(records[i]["zvec"], records[j]["zvec"])
+            dist[i][j] = dist[j][i] = d
+
+    clusters = sorted({r["cluster"] for r in records if r["cluster"]}, key=cluster_sort_key)
+
+    for i, r in enumerate(records):
+        same = [j for j, rr in enumerate(records) if j != i and rr["cluster"] == r["cluster"]]
+        a_raw = mean_or_zero([dist[i][j] for j in same])
+
+        best_b = None
+        best_cluster = ""
+        for cl in clusters:
+            if cl == r["cluster"]:
+                continue
+            idxs = [j for j, rr in enumerate(records) if rr["cluster"] == cl]
+            if not idxs:
+                continue
+            b = mean_or_zero([dist[i][j] for j in idxs])
+            if best_b is None or b < best_b:
+                best_b = b
+                best_cluster = cl
+
+        denom = max(a_raw, best_b) if best_b is not None else 0.0
+        sil = ((best_b - a_raw) / denom) if denom > 0 else 0.0
+
+        r["mean_row"] = mean_or_zero(r["zvec"]) if mixed_scale else mean_or_zero(r["vec"])
+        r["a_i"] = 1.0 / (1.0 + a_raw) if a_raw >= 0 else 0.0
+        r["sil_width"] = sil
+        r["neighbor"] = best_cluster
+        r["a_raw"] = a_raw
+        r["b_raw"] = best_b if best_b is not None else 0.0
+        r["trend"] = r.get("trend_from_file") if r.get("trend_from_file") is not None else pearson_trend_corr(r["vec"])
+
+    return records, st
+
+
 RUN_PASSCODE = "2025" if "RUN_PASSCODE" not in globals() else RUN_PASSCODE
 
 
@@ -187,6 +290,8 @@ def label_font_family(text: str) -> str:
 
 
 # ---------- helpers ----------
+# CHARACTER_CLUSTER_SUPPORT_PATCH_V1
+# Cluster values may be numeric or character labels and are preserved throughout computation.
 
 def smart_split(s: str):
     """
@@ -240,84 +345,133 @@ def first_data_rows(lines, max_rows: int = 30):
     return rows
 
 
+
+
+
 def detect_data_structure(lines):
     """
-    Detect flexible time columns and metric columns.
-    Time columns are the consecutive numeric/date-like columns starting from
-    the 2nd column (index 1), stopping before mean_row or before the first
-    non-time/metric column. This allows A01-A12, M1-M24, 202401-202412, etc.
+    Flexible tabular detector.
+
+    Fixed user rule:
+      1) First column = entity ID.
+      2) Last column = entity name/label.
+      3) Value columns = mostly numeric columns after ID and before metadata.
+      4) Metadata columns may include mean_row, a_i, sil_width, cluster,
+         neighbor, and trend.
+      5) trend replaces the old ff column name and is metadata, not a name column.
     """
     if not lines or not lines[0].strip():
         raise ValueError("Data file has no header row.")
 
     headers = lines[0].rstrip("\n").split("\t")
-    hmap = {h.strip().lower(): i for i, h in enumerate(headers)}
+    if len(headers) < 3:
+        raise ValueError("Data must contain at least ID, one numeric value column, and name/label columns.")
+
+    lower_headers = [h.strip().lower() for h in headers]
+    hmap = {h: i for i, h in enumerate(lower_headers)}
+
+    id_idx = 0
+    label_idx = len(headers) - 1  # fixed rule: last column is always name/label
+
+    metadata_names = {
+        "mean_row", "mean", "average", "avg",
+        "a_i", "ai", "a_star", "astar", "cohesion", "cohesion coefficient",
+        "sil_width", "silhouette", "silhouette_width", "silhouette score",
+        "cluster", "group", "category", "class",
+        "neighbor", "neighbour", "neighbor_cluster", "nearest_cluster",
+        "trend", "ff", "trend_corr", "trend_correlation"
+    }
 
     mean_idx = hmap.get("mean_row")
+    if mean_idx is None:
+        for alt in ("mean", "average", "avg"):
+            if alt in hmap:
+                mean_idx = hmap[alt]
+                break
+
     ai_idx = hmap.get("a_i")
+    if ai_idx is None:
+        for alt in ("ai", "a_star", "astar", "cohesion", "cohesion coefficient"):
+            if alt in hmap:
+                ai_idx = hmap[alt]
+                break
+
     sil_idx = hmap.get("sil_width")
+    if sil_idx is None:
+        for alt in ("silhouette", "silhouette_width", "silhouette score"):
+            if alt in hmap:
+                sil_idx = hmap[alt]
+                break
+
     cluster_idx = hmap.get("cluster")
+    if cluster_idx is None:
+        for alt in ("group", "category", "class"):
+            if alt in hmap:
+                cluster_idx = hmap[alt]
+                break
+
     neighbor_idx = hmap.get("neighbor")
-    label_idx = len(headers) - 1
+    if neighbor_idx is None:
+        for alt in ("neighbour", "neighbor_cluster", "nearest_cluster"):
+            if alt in hmap:
+                neighbor_idx = hmap[alt]
+                break
 
-    metric_names = {"mean_row", "a_i", "sil_width", "cluster", "neighbor"}
-    rows = first_data_rows(lines)
+    trend_idx = hmap.get("trend")
+    if trend_idx is None:
+        for alt in ("ff", "trend_corr", "trend_correlation"):
+            if alt in hmap:
+                trend_idx = hmap[alt]
+                break
 
-    time_indices = []
-    for i in range(1, len(headers)):
-        h = headers[i].strip()
-        hl = h.lower()
-        if mean_idx is not None and i >= mean_idx:
-            break
-        if hl in metric_names:
-            break
-        # Prefer sequential column names containing digits (A01, A02, M1, 202501...)
-        # but verify that the data values are numeric.
-        has_digit = bool(re.search(r"\d", h))
-        numeric_values = [is_number_text(r[i]) for r in rows if len(r) > i]
-        mostly_numeric = bool(numeric_values) and (sum(numeric_values) / len(numeric_values) >= 0.8)
-        if has_digit and mostly_numeric:
-            time_indices.append(i)
-        elif time_indices:
+    # Value columns stop at the first metadata column before the final name column.
+    first_meta_idx = None
+    for i in range(1, label_idx):
+        if lower_headers[i] in metadata_names:
+            first_meta_idx = i
             break
 
-    # Fallback: when mean_row exists, treat every column between ID and mean_row as time.
-    if not time_indices and mean_idx is not None and mean_idx > 1:
-        time_indices = list(range(1, mean_idx))
+    stop_idx = first_meta_idx if first_meta_idx is not None else label_idx
 
-    if not time_indices:
-        raise ValueError("Cannot detect time columns. Time columns should start from the 2nd column and contain digits in their headers, such as A01, A02, ...")
+    rows = first_data_rows(lines, max_rows=50)
+    value_indices = []
+    for i in range(1, stop_idx):
+        if lower_headers[i] in metadata_names:
+            break
+        numeric_flags = [is_number_text(r[i]) for r in rows if len(r) > i]
+        numeric_ratio = (sum(numeric_flags) / len(numeric_flags)) if numeric_flags else 0
+        if numeric_ratio >= 0.8:
+            value_indices.append(i)
 
-    # Infer metric positions when the headers are absent but the original order is used.
-    end_time = time_indices[-1] + 1
-    if mean_idx is None and len(headers) > end_time:
-        mean_idx = end_time
-    if ai_idx is None and len(headers) > end_time + 1:
-        ai_idx = end_time + 1
-    if sil_idx is None and len(headers) > end_time + 2:
-        sil_idx = end_time + 2
-    if cluster_idx is None and len(headers) > end_time + 3:
-        cluster_idx = end_time + 3
-    if neighbor_idx is None and len(headers) > end_time + 4:
-        neighbor_idx = end_time + 4
+    # fallback: numeric columns between ID and name, excluding metadata
+    if not value_indices:
+        for i in range(1, label_idx):
+            if lower_headers[i] in metadata_names:
+                continue
+            numeric_flags = [is_number_text(r[i]) for r in rows if len(r) > i]
+            numeric_ratio = (sum(numeric_flags) / len(numeric_flags)) if numeric_flags else 0
+            if numeric_ratio >= 0.8:
+                value_indices.append(i)
 
-    required = {"mean_row": mean_idx, "a_i": ai_idx, "sil_width": sil_idx, "cluster": cluster_idx}
-    missing = [k for k, v in required.items() if v is None]
-    if missing:
-        raise ValueError("Missing required columns: " + ", ".join(missing))
+    if not value_indices:
+        raise ValueError("Cannot detect numeric value columns.")
 
     return {
         "headers": headers,
-        "time_indices": time_indices,
+        "id_idx": id_idx,
+        "time_indices": value_indices,
+        "value_indices": value_indices,
         "mean_idx": mean_idx,
         "ai_idx": ai_idx,
         "sil_idx": sil_idx,
         "cluster_idx": cluster_idx,
         "neighbor_idx": neighbor_idx,
+        "trend_idx": trend_idx,
         "label_idx": label_idx,
-        "time_headers": [headers[i] for i in time_indices],
+        "time_headers": [headers[i] for i in value_indices],
+        "value_headers": [headers[i] for i in value_indices],
+        "has_precomputed_metrics": mean_idx is not None and ai_idx is not None and sil_idx is not None,
     }
-
 
 def row_values(cols, indices):
     return [to_num(cols[i]) if len(cols) > i else 0.0 for i in indices]
@@ -331,6 +485,23 @@ def mean_or_zero(values):
     return sum(values) / len(values) if values else 0.0
 
 
+def pearson_trend_corr(values):
+    """Pearson correlation between row values and item order 1..n."""
+    vals = [float(v) for v in values]
+    n = len(vals)
+    if n < 2:
+        return 0.0
+    xs = list(range(1, n + 1))
+    mx = mean_or_zero(xs)
+    my = mean_or_zero(vals)
+    sx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+    sy = math.sqrt(sum((y - my) ** 2 for y in vals))
+    if sx == 0 or sy == 0:
+        return 0.0
+    return sum((xs[i] - mx) * (vals[i] - my) for i in range(n)) / (sx * sy)
+
+
+
 def cluster_sort_key(x):
     """Stable sort for numeric or text cluster IDs."""
     try:
@@ -339,8 +510,16 @@ def cluster_sort_key(x):
         return (1, str(x))
 
 
+
 def normalize_cluster_id(x) -> str:
+    """
+    Normalize cluster/category values while preserving character labels.
+    Numeric labels such as 1.0 become "1"; character labels such as
+    "North America", "Europe", or "Medical Center" remain unchanged.
+    """
     x = (str(x) if x is not None else "").strip()
+    if not x:
+        return ""
     try:
         fv = float(x)
         return str(int(fv)) if fv.is_integer() else str(fv)
@@ -352,9 +531,11 @@ def detect_cluster_values(lines):
     """Return sorted cluster/category IDs found in the TXT data."""
     try:
         st = detect_data_structure(lines)
-        cluster_idx = st["cluster_idx"]
+        cluster_idx = st.get("cluster_idx")
     except Exception:
-        return ["1", "2", "3"]
+        return ["1"]
+    if cluster_idx is None:
+        return ["1"]
     vals = []
     for line in lines[1:]:
         if not line or not line.strip():
@@ -365,13 +546,24 @@ def detect_cluster_values(lines):
             if v and v not in vals:
                 vals.append(v)
     vals = sorted(vals, key=cluster_sort_key)
-    return vals or ["1", "2", "3"]
-
+    return vals or ["1"]
 
 def group_display_name(cluster_id: str, is_en: bool) -> str:
-    cluster_id = str(cluster_id)
-    return f"Group {cluster_id}" if is_en else f"群組 {cluster_id}"
-
+    """
+    Display cluster/group labels on the homepage and result page.
+    Numeric clusters are shown as Group 1 / 群組 1.
+    Character clusters are shown directly, e.g., Asia, Europe,
+    Medical Center, North America.
+    """
+    cluster_id = normalize_cluster_id(cluster_id)
+    try:
+        float(cluster_id)
+        is_numeric = True
+    except Exception:
+        is_numeric = False
+    if is_numeric:
+        return f"Group {cluster_id}" if is_en else f"群組 {cluster_id}"
+    return cluster_id
 
 def render_group_radios(cluster_values, selected="1", is_en=False):
     """Build radio buttons based on distinct cluster/category values in the TXT."""
@@ -392,24 +584,33 @@ def render_group_radios(cluster_values, selected="1", is_en=False):
     return "\n        ".join(parts)
 
 
+
 def recalculate_metrics_text(lines):
     """
-    Return a downloadable TXT with flexible mean_row, a_i, sil_width, and neighbor recomputed.
+    Return a downloadable TXT with flexible mean_row, a_i/a*, sil_width, cluster,
+    neighbor, and final name/label.
 
-    Definitions intentionally follow the current main.py monthly-distance rule:
-      - mean_row: mean of detected time columns.
-      - a_i: cohesion = 1 / (1 + mean within-cluster Euclidean distance).
-      - sil_width: (b_i - a_raw) / max(a_raw, b_i).
-      - neighbor: the nearest other cluster, i.e., the cluster with the smallest
-        mean Euclidean distance b_i from the current row.
+    The TXT may contain only:
+      ID + numeric value columns + cluster + name
+    or:
+      ID + numeric value columns + existing metadata + name
+
+    Computation:
+      - Numeric variables are identified flexibly.
+      - z-score normalization is applied column-wise for distance computation.
+      - mean_row is the raw mean when value columns appear to be on a similar
+        scale; otherwise mean_row is the z-score mean.
+      - a_i is exported as a*/cohesion = 1/(1+a_raw), using normalized distance.
+      - sil_width is computed from normalized a_raw and b_raw.
+      - neighbor is the nearest other cluster.
     """
     st = detect_data_structure(lines)
     headers = st["headers"]
-    time_indices = st["time_indices"]
-    cluster_idx = st["cluster_idx"]
+    value_indices = st["time_indices"]
+    cluster_idx = st.get("cluster_idx")
+    trend_idx = st.get("trend_idx")
     label_idx = st["label_idx"]
-    neighbor_idx = st["neighbor_idx"]
-    label_header = headers[label_idx] if label_idx is not None and label_idx < len(headers) else "label"
+    label_header = headers[label_idx] if label_idx is not None and label_idx < len(headers) else "name"
 
     records = []
     for line in lines[1:]:
@@ -417,45 +618,68 @@ def recalculate_metrics_text(lines):
         if not line:
             continue
         cols = line.split("\t")
-        if len(cols) <= max(time_indices + [cluster_idx]):
+        if len(cols) <= max(value_indices + [label_idx]):
             continue
-        vec = row_values(cols, time_indices)
-        cluster = str(int(to_num(cols[cluster_idx]))) if cols[cluster_idx].strip() else ""
+        vec = row_values(cols, value_indices)
+        cluster = normalize_cluster_id(cols[cluster_idx]) if cluster_idx is not None and len(cols) > cluster_idx else "1"
+        if not cluster:
+            cluster = "1"
+        trend_from_file = None
+        if trend_idx is not None and len(cols) > trend_idx and is_number_text(cols[trend_idx]):
+            trend_from_file = to_num(cols[trend_idx])
         records.append({
             "id": cols[0].strip() if cols else "",
             "vec": vec,
             "cluster": cluster,
             "label": cols[label_idx].strip() if len(cols) > label_idx else "",
+            "trend_from_file": trend_from_file,
         })
 
     if not records:
         raise ValueError("No valid data rows to recalculate.")
 
-    # Pairwise distance matrix; simple and stable for this small hospital dataset.
     n = len(records)
+    p = len(value_indices)
+
+    # Column-wise z-score normalization for distances.
+    col_means, col_sds, col_ranges = [], [], []
+    for k in range(p):
+        vals_k = [r["vec"][k] for r in records]
+        mu = mean_or_zero(vals_k)
+        var = mean_or_zero([(v - mu) ** 2 for v in vals_k])
+        sd = math.sqrt(var) if var > 0 else 0.0
+        col_means.append(mu)
+        col_sds.append(sd)
+        col_ranges.append(max(vals_k) - min(vals_k) if vals_k else 0.0)
+
+    nonzero_ranges = [r for r in col_ranges if r > 0]
+    range_ratio = (max(nonzero_ranges) / min(nonzero_ranges)) if len(nonzero_ranges) >= 2 and min(nonzero_ranges) > 0 else 1.0
+    mixed_scale = range_ratio > 10
+
+    for r in records:
+        r["zvec"] = [
+            ((r["vec"][k] - col_means[k]) / col_sds[k]) if col_sds[k] > 0 else 0.0
+            for k in range(p)
+        ]
+
     dist = [[0.0] * n for _ in range(n)]
     for i in range(n):
         for j in range(i + 1, n):
-            d = euclidean(records[i]["vec"], records[j]["vec"])
+            d = euclidean(records[i]["zvec"], records[j]["zvec"])
             dist[i][j] = dist[j][i] = d
 
-    out_header = [headers[0]] + [headers[i] for i in time_indices] + ["mean_row", "a_i", "sil_width", "cluster", "neighbor", label_header]
+    out_header = [headers[0]] + [headers[i] for i in value_indices] + ["mean_row", "a_i", "sil_width", "cluster", "neighbor", "trend", label_header]
     out_lines = ["\t".join(out_header)]
 
-    clusters = sorted({r["cluster"] for r in records if r["cluster"]})
+    clusters = sorted({r["cluster"] for r in records if r["cluster"]}, key=cluster_sort_key)
+
     for i, r in enumerate(records):
         same = [j for j, rr in enumerate(records) if j != i and rr["cluster"] == r["cluster"]]
-        a = mean_or_zero([dist[i][j] for j in same])
+        a_raw = mean_or_zero([dist[i][j] for j in same])
+
         best_b = None
         best_cluster = ""
-        # neighbor = nearest other cluster used as b_i in the silhouette formula.
-        # Tie-break: smaller numeric cluster id first when possible, otherwise lexical order.
-        def _cluster_sort_key(x):
-            try:
-                return (0, float(x))
-            except Exception:
-                return (1, str(x))
-        for cl in sorted(clusters, key=_cluster_sort_key):
+        for cl in clusters:
             if cl == r["cluster"]:
                 continue
             idxs = [j for j, rr in enumerate(records) if rr["cluster"] == cl]
@@ -465,27 +689,28 @@ def recalculate_metrics_text(lines):
             if best_b is None or b < best_b:
                 best_b = b
                 best_cluster = cl
+
         if best_b is None:
             sil = 0.0
         else:
-            denom = max(a, best_b)
-            sil = (best_b - a) / denom if denom > 0 else 0.0
-        cohesion = 1.0 / (1.0 + a) if a >= 0 else 0.0
-        mean_row = mean_or_zero(r["vec"])
+            denom = max(a_raw, best_b)
+            sil = (best_b - a_raw) / denom if denom > 0 else 0.0
+
+        cohesion = 1.0 / (1.0 + a_raw) if a_raw >= 0 else 0.0
+        mean_row = mean_or_zero(r["zvec"]) if mixed_scale else mean_or_zero(r["vec"])
+
         vals = [r["id"]] + [f"{v:g}" for v in r["vec"]] + [
             f"{mean_row:.2f}",
-            f"{cohesion:.2f}",
+            f"{cohesion:.4f}",
             f"{sil:.2f}",
             r["cluster"],
             best_cluster,
+            f"{(r.get('trend_from_file') if r.get('trend_from_file') is not None else pearson_trend_corr(r['vec'])):.9f}",
             r["label"],
         ]
         out_lines.append("\t".join(vals))
+
     return "\n".join(out_lines) + "\n"
-
-
-RUN_PASSCODE = "2025"
-
 
 def is_english_ui(lang: str = "") -> bool:
     """Force English UI with ?lang=en or hidden form field lang=en."""
@@ -506,6 +731,7 @@ def ui_strings(is_en: bool, page_title: str = "") -> dict:
             "period_label": f"{t} time series:",
             "cohesion_btn": "Cohesion Plot",
             "silhouette_btn": "Silhouette Plot",
+            "trend_btn": "Trend Plot",
             "lookup_btn": f"Search {t}",
             "id_label": "ID code:",
             "recalc_title": "Recalculate mean_row / a_i / sil_width / neighbor",
@@ -535,6 +761,7 @@ def ui_strings(is_en: bool, page_title: str = "") -> dict:
             "mean": "Mean",
             "cohesion": "Cohesion",
             "silhouette": "Silhouette",
+            "trend": "Trend correlation",
             "plot_suffix": "higher x = better fit",
         }
     return {
@@ -547,6 +774,7 @@ def ui_strings(is_en: bool, page_title: str = "") -> dict:
         "period_label": f"12個月{t}:",
         "cohesion_btn": "畫內聚係數圖",
         "silhouette_btn": "畫輪廓分數圖",
+        "trend_btn": "畫趨勢相關圖",
         "lookup_btn": f"查醫院{t}",
         "id_label": "醫院健保碼:",
         "recalc_title": "重新計算 mean_row / a_i / sil_width / neighbor",
@@ -576,6 +804,7 @@ def ui_strings(is_en: bool, page_title: str = "") -> dict:
         "mean": "均值",
         "cohesion": "內聚係數",
         "silhouette": "輪廓分數",
+        "trend": "趨勢相關",
         "plot_suffix": "縱座標類盒形圖;橫座標愈右=愈符常模",
     }
 
@@ -700,6 +929,7 @@ FORM_HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="controls">
         <button type="submit" name="plot_type" value="cohesion"   class="btn btn-blue">畫內聚係數圖</button>
         <button type="submit" name="plot_type" value="silhouette" class="btn btn-orange">畫輪廓分數圖</button>
+        <button type="submit" name="plot_type" value="trend" class="btn btn-purple">畫趨勢相關圖</button>
         <button type="submit" name="plot_type" value="IDcode"     class="btn btn-green">查醫院護病比</button>
 
         <label for="IDcode2">醫院健保碼:</label>
@@ -771,6 +1001,7 @@ def render_form(title: str = "護病比", data_url: str = "", data_file: str = "
             f'12個月{t}:': ui['period_label'],
             '畫內聚係數圖': ui['cohesion_btn'],
             '畫輪廓分數圖': ui['silhouette_btn'],
+            '畫趨勢相關圖': ui.get('trend_btn','Trend Plot'),
             f'查醫院{t}': ui['lookup_btn'],
             '醫院健保碼:': ui['id_label'],
             '重新計算 mean_row / a_i / sil_width / neighbor': ui['recalc_title'],
@@ -935,7 +1166,7 @@ async def process(
 
 
     metric_type = original_plot_type
-    if metric_type not in ("cohesion", "silhouette"):
+    if metric_type not in ("cohesion", "silhouette", "trend"):
         metric_type = "cohesion"
 
     content = (nurseratio or "").strip()
@@ -955,11 +1186,14 @@ async def process(
         return render_error(f"❌ Cannot detect data structure: {e}")
 
     time_indices = st["time_indices"]
-    mean_idx = st["mean_idx"]
-    ai_idx = st["ai_idx"]
-    sil_idx = st["sil_idx"]
-    cluster_idx = st["cluster_idx"]
+    mean_idx = st.get("mean_idx")
+    ai_idx = st.get("ai_idx")
+    sil_idx = st.get("sil_idx")
+    cluster_idx = st.get("cluster_idx")
+    trend_idx = st.get("trend_idx")
     label_idx = st["label_idx"]
+    metric_records, _metric_st = compute_metrics_records(lines)
+    metric_by_id = {str(r["id"]).strip().lower(): r for r in metric_records}
     nnn = len(time_indices)
 
     # ---------- 依 IDcode 取彈性月份/時間欄位數值 ----------
@@ -990,82 +1224,170 @@ async def process(
 
     target_arr = [to_num(x) for x in content_list]
 
-    # ---------- 全體樣本依 cluster/category 動態計算距離 ----------
-    cluster_sum = {}
-    cluster_n = {}
-
+    # ---------- 即時計算 target 與全體樣本的 a*/SS/neighbor ----------
+    # TXT no longer needs precomputed mean_row/a_i/sil_width.  The app builds
+    # normalized vectors from the detected numeric columns, computes each row's
+    # cohesion a*=1/(1+a(i)), silhouette score, and nearest neighbor cluster,
+    # then uses those values for the plot.
+    data_records = []
+    target_cluster_from_row = ""
     for idx in range(1, len(lines)):
         line = lines[idx].strip()
         if not line:
             continue
-        cols = line.split("	")
-        if len(cols) > max(time_indices + [cluster_idx]):
-            sdist = 0.0
-            for pos, col_idx in enumerate(time_indices):
-                val = to_num(cols[col_idx]) if len(cols) > col_idx else 0.0
-                diff = val - target_arr[pos]
-                sdist += diff * diff
-            if sdist > 0:
-                d = math.sqrt(sdist)
-                cluster = normalize_cluster_id(cols[cluster_idx])
-                if cluster:
-                    cluster_sum[cluster] = cluster_sum.get(cluster, 0.0) + d
-                    cluster_n[cluster] = cluster_n.get(cluster, 0) + 1
+        cols = line.split("\t")
+        if len(cols) > max(time_indices + [cluster_idx, label_idx]):
+            vec = [to_num(cols[col_idx]) if len(cols) > col_idx else 0.0 for col_idx in time_indices]
+            cl = normalize_cluster_id(cols[cluster_idx])
+            if not cl:
+                continue
+            rid = cols[0].strip() if cols else ""
+            lab = cols[label_idx].strip() if len(cols) > label_idx else rid
+            trend_from_file = None
+            if trend_idx is not None and len(cols) > trend_idx and is_number_text(cols[trend_idx]):
+                trend_from_file = to_num(cols[trend_idx])
+            rec = {
+                "id": rid,
+                "vec": vec,
+                "cluster": cl,
+                "label": lab,
+                "trend_from_file": trend_from_file
+            }
+            data_records.append(rec)
+            if target_id and rid.lower() == target_id.lower():
+                target_cluster_from_row = cl
 
-    cluster_ai = {cl: round(cluster_sum.get(cl, 0.0) / cluster_n.get(cl, 1), 4) for cl in cluster_sum}
+    if not data_records:
+        return render_error("❌ No valid rows found for metric computation.")
 
-    # ---------- 選擇動態 group/category ----------
-    hospital = normalize_cluster_id(hospital or "1")
-    sd_nurse = 0
-    a_i = cluster_ai.get(hospital, 0.0)
-    other_ai = {cl: val for cl, val in cluster_ai.items() if cl != hospital}
-    if other_ai:
-        neighbor, b_i = min(other_ai.items(), key=lambda kv: kv[1])
-    else:
-        neighbor, b_i = "", 0.0
-    samplesize = cluster_n.get(hospital, 0)
-    hospitaltype = group_display_name(hospital, is_en)
+    p_cols = len(time_indices)
+    col_means = []
+    col_sds = []
+    for k in range(p_cols):
+        vals_k = [r["vec"][k] for r in data_records]
+        mu = mean_or_zero(vals_k)
+        var = mean_or_zero([(v - mu) ** 2 for v in vals_k])
+        sd = math.sqrt(var) if var > 0 else 0.0
+        col_means.append(mu)
+        col_sds.append(sd)
 
-    max_value = max(a_i, b_i)
-    if max_value == 0:
-        sil_i = 0.0
-    else:
-        sil_i = (b_i - a_i) / max_value
+    def zscore_vec(vec):
+        return [((vec[k] - col_means[k]) / col_sds[k]) if col_sds[k] > 0 else 0.0 for k in range(p_cols)]
 
-    a_i = round(1.0 / (1.0 + a_i), 2) if a_i >= 0 else 0.0
-    sil_i = round(sil_i, 2)
+    for r in data_records:
+        r["zvec"] = zscore_vec(r["vec"])
+        r["mean"] = mean_or_zero(r["vec"])
+        # Trend/correlation coefficient:
+        # use TXT trend column first; compute Pearson only if absent.
+        r["trend"] = (
+            r["trend_from_file"]
+            if r.get("trend_from_file") is not None
+            else pearson_trend_corr(r["vec"])
+        )
+
+    clusters = sorted({r["cluster"] for r in data_records}, key=cluster_sort_key)
+
+    def compute_one_metrics(vec, own_cluster, exclude_id=""):
+        """Compute cohesion, silhouette, and nearest cluster for a target vector."""
+        z = zscore_vec(vec)
+        same_d = []
+        cluster_d = {}
+        for r in data_records:
+            # Exclude the exact selected entity when recomputing its own metrics.
+            if exclude_id and r["id"].lower() == exclude_id.lower():
+                continue
+            dval = euclidean(z, r["zvec"])
+            if r["cluster"] == own_cluster:
+                same_d.append(dval)
+            else:
+                cluster_d.setdefault(r["cluster"], []).append(dval)
+        a_raw = mean_or_zero(same_d)
+        best_cluster = ""
+        b_raw = 0.0
+        if cluster_d:
+            best_cluster, b_raw = min(
+                ((cl, mean_or_zero(ds)) for cl, ds in cluster_d.items()),
+                key=lambda kv: (kv[1], cluster_sort_key(kv[0]))
+            )
+        denom = max(a_raw, b_raw)
+        sil = (b_raw - a_raw) / denom if denom > 0 else 0.0
+        cohesion = 1.0 / (1.0 + a_raw) if a_raw >= 0 else 0.0
+        return {
+            "a_raw": a_raw,
+            "cohesion": cohesion,
+            "sil": sil,
+            "neighbor": best_cluster,
+            "b_raw": b_raw,
+        }
+
+    # Choose the displayed group.  If hospital is absent, use the selected row's cluster.
+    hospital = normalize_cluster_id(hospital or target_cluster_from_row or "1")
+    if target_cluster_from_row and (not hospital or hospital not in clusters):
+        hospital = target_cluster_from_row
+
+    target_metrics = compute_one_metrics(target_arr, hospital, target_id)
+    a_i = round(target_metrics["cohesion"], 4)
+    sil_i = round(target_metrics["sil"], 2)
+    neighbor = target_metrics["neighbor"]
     targetmean = round(sum(target_arr) / len(target_arr), 2) if target_arr else 0.0
+    target_trend = round(pearson_trend_corr(target_arr), 4)
+    if target_id:
+        for r in data_records:
+            if r["id"].lower() == target_id.lower() and r.get("trend") is not None:
+                target_trend = round(float(r["trend"]), 4)
+                break
 
-    # ---------- 抽出同層級醫院點 ----------
+    # If the target ID exists in the TXT, use fully recomputed metrics from
+    # flexible numeric columns. This works even when the TXT has no precomputed
+    # mean_row/a_i/sil_width metadata columns.
+    target_metric = metric_by_id.get(target_id.lower()) if target_id else None
+    if target_metric is not None:
+        a_i = round(float(target_metric.get("a_i", 0.0)), 4)
+        sil_i = round(float(target_metric.get("sil_width", 0.0)), 2)
+        target_trend = round(float(target_metric.get("trend", target_trend)), 4)
+        neighbor = normalize_cluster_id(target_metric.get("neighbor", neighbor))
+        targetmean = round(float(target_metric.get("mean_row", targetmean)), 2)
+        # Use the target row's cluster unless user explicitly selected another
+        # hospital/group in the URL or form.
+        if not hospital:
+            hospital = normalize_cluster_id(target_metric.get("cluster", hospital))
+
+    # Precompute all reference-row metrics for plotting, regardless of whether
+    # mean_row/a_i/sil_width already exist in the TXT.
+    for r in data_records:
+        m = compute_one_metrics(r["vec"], r["cluster"], r["id"])
+        r["cohesion"] = m["cohesion"]
+        r["sil"] = m["sil"]
+        r["neighbor"] = m["neighbor"]
+
+    samplesize = sum(1 for r in data_records if r["cluster"] == hospital)
+    hospitaltype = group_display_name(hospital, is_en)
+    sd_nurse = 0
+
+    # ---------- 抽出同層級/group 的點 ----------
     norm_x = []
     norm_y = []
     norm_custom = []
     percentile = 0
     mnum = 0
 
-    for idx in range(1, len(lines)):
-        line = lines[idx].strip()
-        if not line:
+    for r in data_records:
+        if r["cluster"] != hospital:
             continue
-        cols = line.split("\t")
-        if len(cols) > max(mean_idx, ai_idx, sil_idx, cluster_idx, label_idx) and normalize_cluster_id(cols[cluster_idx]) == hospital:
-            hosp_id = cols[0].strip()
-            hosp_name = cols[label_idx].strip()
-
-            mmean2 = to_num(cols[mean_idx])
-            mai2 = to_num(cols[ai_idx])
-            msil2 = to_num(cols[sil_idx])
-
-            if mmean2 <= targetmean:
-                percentile += 1
-            mnum += 1
-
-            if metric_type == "cohesion":
-                norm_x.append(mai2)
-            else:
-                norm_x.append(msil2)
-            norm_y.append(mmean2)
-            norm_custom.append([hosp_name, hosp_id, mai2, msil2, mmean2])
+        mmean2 = r["mean"]
+        mai2 = r["cohesion"]
+        msil2 = r["sil"]
+        if mmean2 <= targetmean:
+            percentile += 1
+        mnum += 1
+        if metric_type == "cohesion":
+            norm_x.append(mai2)
+        elif metric_type == "trend":
+            norm_x.append(float(r.get("trend", pearson_trend_corr(r["vec"]))))
+        else:
+            norm_x.append(msil2)
+        norm_y.append(mmean2)
+        norm_custom.append([r["label"], r["id"], mai2, msil2, mmean2, float(r.get("trend", 0.0))])
 
     total = mnum
     percentile_h = round((percentile / total) * 100, 2) if total > 0 else 0.0
@@ -1092,8 +1414,12 @@ async def process(
     params_sil = dict(params_common)
     params_sil["plot_type"] = "silhouette"
 
+    params_trend = dict(params_common)
+    params_trend["plot_type"] = "trend"
+
     weblink_coh = base_url + "?" + urlencode(params_coh, encoding="utf-8")
     weblink_sil = base_url + "?" + urlencode(params_sil, encoding="utf-8")
+    weblink_trend = base_url + "?" + urlencode(params_trend, encoding="utf-8")
     home_params = preserve_cmc_param({"title": page_title}, cmc_ok)
     if lang:
         home_params["lang"] = lang
@@ -1109,6 +1435,11 @@ async def process(
         xtitle = ui["cohesion"]
         ytitle = ui["mean"]
         CC = a_i
+    elif metric_type == "trend":
+        mtitle = f"{page_title}: Mean vs Trend Correlation" if is_en else f"{page_title}：均值 vs 趨勢相關"
+        xtitle = ui.get("trend", "Trend correlation")
+        ytitle = ui["mean"]
+        CC = target_trend
     else:
         mtitle = f"{page_title}: Mean vs Silhouette ({ui['plot_suffix']})" if is_en else f"{page_title}：均值 vs 輪廓分數(縱座標類盒形圖;橫座標愈右=愈符常模)"
         xtitle = ui["silhouette"]
@@ -1142,6 +1473,7 @@ async def process(
     hospitaltype_html = html_lib.escape(hospitaltype)
     weblink_coh_html = html_lib.escape(weblink_coh)
     weblink_sil_html = html_lib.escape(weblink_sil)
+    weblink_trend_html = html_lib.escape(weblink_trend)
     home_url_html = html_lib.escape(home_url)
     xaxis_title = f"{xtitle} (Fit Index)" if is_en else f"{xtitle}(Fit指標)"
     language_line_html = f"<div class='summary-text' style='color:#2563eb;font-weight:bold;'>{ui['language_line']}</div>" if is_en else ""
@@ -1241,6 +1573,7 @@ async def process(
       {ui['switch_mode']}
       <a href="{weblink_coh_html}" class="btn btn-blue">{ui['cohesion_btn']}</a>
       <a href="{weblink_sil_html}" class="btn btn-orange">{ui['silhouette_btn']}</a>
+      <a href="{weblink_trend_html}" class="btn btn-purple">{ui.get('trend_btn', 'Trend Plot')}</a>
     </div>
 
     <div class="metrics-grid">
@@ -1287,11 +1620,23 @@ async def process(
 
     var targetCohesion = {a_i};
     var targetSilhouette = {sil_i};
+    var targetTrend = {target_trend};
 
     var allX = normX.slice();
     var allY = normY.slice();
     allX.push(targetX);
     allY.push(targetY);
+
+    // Bubble size follows y-axis value (mean_row).
+    // Higher mean_row -> larger bubble; lower mean_row -> smaller bubble.
+    var yFiniteForSize = normY.filter(function(v) {{ return Number.isFinite(v); }});
+    var yMinSize = Math.min.apply(null, yFiniteForSize);
+    var yMaxSize = Math.max.apply(null, yFiniteForSize);
+    var ySizeSpan = Math.max(0.000001, yMaxSize - yMinSize);
+    var bubbleSizes = normY.map(function(v) {{
+      var z = (v - yMinSize) / ySizeSpan;
+      return 7 + z * 13;   // size range: 7–20
+    }});
 
     var nAll = allY.length;
     var meanX = allX.reduce(function(s, d) {{ return s + d; }}, 0) / Math.max(1, nAll);
@@ -1322,8 +1667,9 @@ async def process(
       type: 'scatter',
       name: '{ui['ref_name']}',
       marker: {{
-        size: 10,
-        opacity: 0.8
+        size: bubbleSizes,
+        sizemode: 'diameter',
+        opacity: 0.78
       }},
       customdata: normCustom,
       hovertemplate:
@@ -1332,7 +1678,8 @@ async def process(
         (is_en ? 'Group: ' : '層級：') + hospitalLevel + '<br>' +
         (is_en ? 'Mean: %{{customdata[4]:.2f}}<br>' : '均值：%{{customdata[4]:.2f}}<br>') +
         (is_en ? 'Cohesion: %{{customdata[2]:.2f}}<br>' : '內聚係數：%{{customdata[2]:.2f}}<br>') +
-        (is_en ? 'Silhouette: %{{customdata[3]:.2f}}<extra></extra>' : '輪廓分數：%{{customdata[3]:.2f}}<extra></extra>')
+        (is_en ? 'Silhouette: %{{customdata[3]:.2f}}<br>' : '輪廓分數：%{{customdata[3]:.2f}}<br>') +
+        (is_en ? 'Trend: %{{customdata[5]:.2f}}<extra></extra>' : '趨勢相關：%{{customdata[5]:.2f}}<extra></extra>')
     }};
 
     var traceTarget = {{
@@ -1360,8 +1707,9 @@ async def process(
         targetHoverLabel + '<br>' +
         (is_en ? 'Label: ' : '標籤：') + targetLabel + '<br>' +
         (is_en ? 'Mean: %{{y:.2f}}<br>' : '均值：%{{y:.2f}}<br>') +
-        (is_en ? 'Cohesion fit: ' : '聚內係數契合度：') + targetCohesion.toFixed(2) + '<br>' +
-        (is_en ? 'Silhouette fit: ' : '輪廓分數契合度：') + targetSilhouette.toFixed(2) + '<extra></extra>'
+        (is_en ? 'Cohesion fit: ' : '聚內係數契合度：') + targetCohesion.toFixed(4) + '<br>' +
+        (is_en ? 'Silhouette fit: ' : '輪廓分數契合度：') + targetSilhouette.toFixed(2) + '<br>' +
+        (is_en ? 'Trend correlation: ' : '趨勢相關：') + targetTrend.toFixed(2) + '<extra></extra>'
     }};
 
     var shapes = [
